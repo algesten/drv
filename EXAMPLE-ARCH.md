@@ -25,6 +25,31 @@ the application architecture built on top of it.
 
 ---
 
+## Invariants
+
+Every rule in this document serves four invariants. Judge code by them. The
+rules and anti-patterns below illustrate the invariants; they do not list every
+way to break them. Code that satisfies every specific rule but breaks an
+invariant is wrong.
+
+1. **One source of truth.** A memo derives every fact the application shows,
+   returns or acts on from sources. *Test:* can the fact differ between two
+   views, two interfaces, or a fresh start and a running process? Then
+   something outside the memo derives it.
+2. **The UI is a view, not a model.** The UI renders memo output and reports
+   user decisions. It holds no derived state and makes no product decision:
+   no filtering, sorting, counting, grouping or combining of runtime fields.
+   *Test:* strip the UI down to rendering, input and local mechanics such as
+   focus and scroll. Is everything shown still correct and current?
+3. **Wake on change, never poll.** Work happens because a source changed or a
+   deadline arrived. *Test:* does any timer, loop or periodic read ask whether
+   something changed?
+4. **One implementation.** Each rule, operation and view model exists once,
+   whichever interface, platform or host uses it. *Test:* would changing the
+   behavior mean editing two places?
+
+---
+
 ## Query-driven vs reactive
 
 Reactive architectures push notifications to observers: "when X changes, do
@@ -444,166 +469,58 @@ fn mic_action<'a, 'b, 'c>(
 `Opening` counts as actual because an open is already in flight; this prevents
 duplicate opens.
 
-### Anti-pattern: derived UI state
+### Anti-pattern: the UI re-derives or re-assembles the model
 
-The UI layer is a driver: it should *render* runtime queries, not
-*re-derive* them. A boolean or enum that combines runtime fields over FFI, a
-channel, or another narrow surface is a query in the wrong language.
+Both forms break invariant 2. A boolean that combines runtime fields in the UI
+is a query in the wrong language, repeated per platform:
 
 ```kotlin
-// ANTI-PATTERN: query in Kotlin
+// ANTI-PATTERN: query in Kotlin (and again in Swift)
 val connected = handle != 0L && (exit == null || exit == Running)
 ```
 
-```swift
-// SAME ANTI-PATTERN: query in Swift
-let connected = runtime.lastExit == nil && runtime.isAlive
-```
-
-The runtime crate has the sources, so the combination rule belongs there.
-Write the rule as a memo, expose one value across the boundary, and let the UI
-read it.
+Write the rule once as a memo and expose its value:
 
 ```rust
-// In the runtime crate:
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ConnectionPhase { Disconnected, Connecting, Connected, Reconnecting, Failed }
-
-impl ConnectionPhase {
-    pub fn is_active(self) -> bool {
-        matches!(self, ConnectionPhase::Connecting | ConnectionPhase::Connected
-                     | ConnectionPhase::Reconnecting)
-    }
-}
-
 #[drv::memo(single)]
-pub fn connection_phase<'a, 'b>(
-    desired: DesiredInput<'a>,
-    rtc:     RtcInput<'b>,
-) -> ConnectionPhase { /* … */ }
+pub fn connection_phase<'a, 'b>(desired: DesiredInput<'a>, rtc: RtcInput<'b>)
+    -> ConnectionPhase { /* … */ }
 ```
 
-```kotlin
-// On the UI side:
-val connected = isPhaseActive(Native.connectionPhase(handle))
-```
-
-```swift
-// On the UI side:
-let connected = runtime.connectionPhase.isActive
-```
-
-Adding inputs later is one memo change and no UI rewrites.
-
-#### How to spot it on review
-
-- `&&` or `||` over runtime-observed fields belongs in a memo.
-- Similar `if` / `when` ladders across platform UIs belong in a memo.
-- `onChange` / `LaunchedEffect` / `Observer` used to sync derived state is a
-  memo with extra steps.
-
-UI lifecycle (handle allocation, async resource freeing) is UI-side driver
-work. Derivation from runtime-observed facts belongs in runtime memos.
-
-### Anti-pattern: the view model assembled across the FFI
-
-The previous anti-pattern is about *deriving* a value UI-side. This one is
-about *transport*: even when every field is a faithful memo read, **pulling
-the view model across the boundary one field at a time, and re-declaring its
-shape once per platform, is the same mistake one level up.**
-
-The render layer should read *one parked view model per change*, not call N
-narrow accessors per frame. The shape lives in the runtime, defined once; each
-UI decodes that one shape. Two tells that it has gone wrong:
-
-```swift
-// ANTI-PATTERN: the view assembles the model by calling N getters at render
-var remoteTiles: [RemoteTile] {
-    let count = runtime_remote_tile_count(rt)
-    return (0..<count).map { i in
-        RemoteTile(
-            id:        readString { runtime_remote_tile_id_at(rt, i, $0, $1) },
-            hue:       Int(runtime_remote_tile_hue_at(rt, i)),
-            micMuted:  runtime_remote_tile_mic_muted_at(rt, i),
-            videoOff:  runtime_remote_tile_video_off_at(rt, i),
-            // …8 more per-field calls per tile, every render…
-        )
-    }
-}
-```
-
-```kotlin
-// SAME ANTI-PATTERN, re-declared a second time in the other UI:
-data class RemoteTile(val id: String, val hue: Int, val micMuted: Boolean, …)
-fun snapshotRemoteTiles(h: Long) = (0 until Native.remoteTileCount(h)).map { i ->
-    RemoteTile(Native.remoteTileIdAt(h, i), Native.remoteTileHueAt(h, i), …)
-}
-```
-
-Three costs compound:
-
-- **The shape is duplicated per platform.** `RemoteTile` exists in Swift *and*
-  in Kotlin, hand-kept in sync, drifting field-by-field (one platform grows a
-  20th getter the other lacks). The "single source of truth" stops at the memo
-  output and forks at the boundary.
-- **The transport is O(fields × items) FFI calls per render.** A 50-tile grid
-  is hundreds of boundary crossings every frame, each a separate
-  length-query-then-copy dance for strings.
-- **It invites a fixed-cadence poll.** Because no single signal says "the model
-  changed," the UI re-pulls everything on a timer — which is the *spin* the
-  "wake on event" rule forbids, now mass-multiplied: every poll re-allocates
-  the whole graph whether or not anything moved.
-
-Corrective shape: **the runtime owns one view-model type, a memo composes it
-from the per-field memos, and exactly one value crosses the boundary per
-change.** Serialize it once (any self-describing format both sides already
-decode — JSON, MessagePack), park it, signal "new model," let each UI decode
-the one shape into its render structs.
+Assembling the view model in the UI is the same mistake even when every field
+is a faithful memo read. Walking it across the boundary with `*_count()` and
+per-field `*_at(i)` getters re-declares its shape per platform (invariant 4),
+costs O(fields × items) calls per render and invites a timer re-pull
+(invariant 3). Instead, one memo composes the whole view model from the
+per-field memos, and one serialized value crosses the boundary per change:
 
 ```rust
-// One type, defined once, in the runtime crate. The memos above feed it.
 #[derive(Serialize, Clone, PartialEq)]
 pub struct InCallViewModel {
     pub connection_phase: ConnectionPhase,
-    pub self_tile:        SelfTile,
     pub remote_tiles:     Vec<RemoteTile>,
-    pub screen_share:     Option<ScreenShare>,
     // …the whole drawable model, in one place…
 }
 
 #[drv::memo(single)]
-pub fn in_call_view_model(/* the source inputs */) -> InCallViewModel {
-    InCallViewModel {
-        connection_phase: connection_phase(/* … */),
-        self_tile:        self_participant(/* … */),
-        remote_tiles:     remote_participants(/* … */),
-        screen_share:     active_screen_share(/* … */),
-    }
-}
+pub fn in_call_view_model(/* the source inputs */) -> InCallViewModel { /* … */ }
 ```
 
-```swift
-// One boundary call per change; decode the one shared shape.
-struct InCallViewModel: Decodable { /* mirrors the Rust struct */ }
-let vm = try JSONDecoder().decode(InCallViewModel.self, from: parkedBytes)
-```
-
-The memo is the "view compiler": when a driver pushes a fact, only the
-sub-memos downstream of it recompute, so composing the whole model per change
-is still cheap. The model is parked in shared memory; the main loop signals the
-UI once; the UI renders the parked value. That is the same **set inputs → ask
-questions → act on answers** loop, with "render" reading a single answer
-instead of interrogating the database field by field.
+Only sub-memos downstream of a changed fact recompute, so composing the model
+per change stays cheap. The main loop signals the UI once; the UI decodes and
+renders that one value.
 
 #### How to spot it on review
 
-- A `*_count()` accessor paired with `*_at(i)` per-field getters — the model is
-  being walked across the boundary by hand.
-- The same `data class` / `struct` view-model shape declared in both the Swift
-  and Kotlin (or other per-platform) source trees.
-- The UI re-reads the model on a timer rather than on a change signal.
+- `&&`, `||` or `if` / `when` ladders over runtime fields in UI code.
+- Filtering, sorting, counting or grouping model data in the UI.
+- `onChange` / `LaunchedEffect` / observers that sync derived state.
+- `*_count()` with per-field `*_at(i)` getters, or one view-model shape
+  declared per platform.
+- The UI re-reading the model on a timer instead of a change signal.
+
+UI lifecycle, such as handle allocation and freeing resources, is UI-side
+driver work.
 
 ---
 
