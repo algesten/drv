@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "drv",
     "drv-macros",
+    "drv-check",
     "drv-tests-xcrate/core",
     "drv-tests-xcrate/consumer",
 ]

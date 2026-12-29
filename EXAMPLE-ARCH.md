@@ -32,6 +32,9 @@ rules and anti-patterns below illustrate the invariants; they do not list every
 way to break them. Code that satisfies every specific rule but breaks an
 invariant is wrong.
 
+The optional `drv-check` tool tests the rules tagged *drv-check* below by
+reading source, with no build cost. `drv-check --explain <rule>` says how.
+
 1. **One source of truth.** A memo derives every fact the application shows,
    returns or acts on from sources. *Test:* can the fact differ between two
    views, two interfaces, or a fresh start and a running process? Then
@@ -121,7 +124,8 @@ pub struct MicPreference {
 
 Sources are plain Rust structs. `drv` doesn't wrap them; memoization lives in
 per-memo thread-local caches keyed by input value. Drivers and the main loop
-pass `&mut MySource` around and mutate fields directly.
+pass `&mut MySource` around and mutate fields directly. A fact derived from
+them belongs to a memo, not a method. *drv-check: `derives-outside-memo`*
 
 Drivers should not know about user preferences, and UI handlers should not
 know about OS enumeration. Memos bridge sources via **inputs**: projections
@@ -222,7 +226,8 @@ pub struct Document {
 
 ## Drivers: the sync/async split
 
-A driver manages one external-fact source. Every driver has two sides:
+A driver manages one external-fact source, and nothing else writes it
+(*drv-check: `single-writer`*). Every driver has two sides:
 
 ### The synchronous side: the source
 
@@ -290,6 +295,9 @@ impl MicEnumerationDriver {
 }
 ```
 
+Both branch on the event or action, never on source state alone: that decision
+is a memo's. *drv-check: `decides-outside-memo`*
+
 ### The execute pattern
 
 Some drivers also need to act on query results. For example, the mic stream
@@ -327,7 +335,7 @@ impl MicStreamDriver {
 
 The sync write is critical: without it, the next query sees unchanged source
 state and returns the same action again. Execute writes intent, the query
-returns `Noop`, and work is not re-triggered.
+returns `Noop`, and work is not re-triggered. *drv-check: `execute-no-intent`*
 
 ### Pure output drivers
 
@@ -391,7 +399,8 @@ driver-completion churn, and "chosen, not discovered" stops being true.
 ## Queries: desired state, not transitions
 
 The fundamental unit of logic is a `drv` memo that describes what should be
-true given the current inputs.
+true given the current inputs. It is pure, and a decision built on its result
+is another memo. *drv-check: `memo-impure`, `derives-outside-memo`*
 
 ### Anti-pattern: transition handlers
 
@@ -519,6 +528,8 @@ renders that one value.
   declared per platform.
 - The UI re-reading the model on a timer instead of a change signal.
 
+*drv-check: `derives-outside-memo`*
+
 UI lifecycle, such as handle allocation and freeing resources, is UI-side
 driver work.
 
@@ -577,11 +588,13 @@ Phase boundaries stay strict:
 - **Execute** writes intent into sources and starts async work.
 - **Render** reads memoized view models and pushes UI updates.
 
+Only the loop spans phases. *drv-check: `phase-mix`*
+
 ### Wake on event, don't spin
 
 Block until a driver completion, user input, or deadline. **Never sleep a
 fixed duration "just in case."** Fixed ticks burn idle CPU and add latency
-when an event arrives just after sleep starts.
+when an event arrives just after sleep starts. *drv-check: `fixed-sleep`*
 
 The specific primitive depends on how the drivers are wired:
 
@@ -840,9 +853,11 @@ HTTP. Use the `platform-*` prefix so the dependency exception is explicit:
 - `state-*` depends on nothing (or only on shared primitive crates).
 - `platform-*` may depend on `state-*` and shared primitives; not on
   `driver-*`.
-- `driver-*` may depend on `platform-*` and on `state-*`; must not
-  depend on other `driver-*`.
+- `driver-*` may depend on `platform-*` and shared primitives (value
+  types such as a media time); not on `state-*` or other `driver-*`.
 - `runtime` depends on all of them.
+
+*drv-check: `layer-deps`*
 
 **Not every cross-cutting concern is a platform driver.** The criterion is
 *multiple domain drivers actively call into it*, not "many app parts observe
@@ -955,7 +970,7 @@ upstream of the cache also makes broad derived values like `sum_bps` churn and
 recompute downstream memos that needed narrower dependencies.
 
 Rule: **Inputs project; memos compute.** A `filter` / `map` / `sum` / `fold` /
-`match` inside `Input::new` is a memo trying to escape.
+`match` inside `Input::new` is a memo trying to escape. *drv-check: `input-computes`*
 
 ---
 

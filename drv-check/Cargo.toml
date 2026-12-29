@@ -1,0 +1,21 @@
+[package]
+name = "drv-check"
+version = "0.4.5"
+authors = ["Martin Algesten <martin@algesten.se>"]
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/algesten/drv"
+homepage = "https://github.com/algesten/drv"
+description = "Check a drv application against the query-driven architecture"
+readme = "README.md"
+keywords = ["memoization", "incremental", "architecture", "lint", "drv"]
+categories = ["development-tools"]
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
+toml = "0.8"
+
+[lints]
+workspace = true
